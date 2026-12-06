@@ -28,7 +28,7 @@ async def safe_send(send_coro_factory, retries=3):
 
 youtube_dl.utils.bug_reports_message = lambda *args, **kwargs: ''
 FFMPEG_OPTIONS = {
-   'options': '-vn',
+   'options': '-vn -loglevel warning',
    'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5'
 }
 
@@ -45,7 +45,7 @@ class  YTDLSource(discord.PCMVolumeTransformer):
     self.uploader = data.get('uploader') or data.get('artist') or data.get('creator')
   
   _YDL_OPTS = {
-      'format': 'bestaudio/best',
+      'format': 'bestaudio[protocol^=http]/bestaudio/best',
       'restrictfilenames': True,
       'noplaylist': True,
       'nocheckcertificate': True,
@@ -140,9 +140,15 @@ class  YTDLSource(discord.PCMVolumeTransformer):
       filename = data['url'] if stream else data.get('filename')
 
       http_headers = data.get('http_headers') or {}
-      headers_str = ''.join(f'{k}: {v}\r\n' for k, v in http_headers.items())
+      headers_str = ''.join(
+          f'{k}: {str(v).replace(chr(34), chr(92) + chr(34))}\r\n'
+          for k, v in http_headers.items()
+      )
 
-      is_hls = isinstance(filename, str) and ('.m3u8' in filename or '/hls' in filename.lower())
+      protocol = (data.get('protocol') or '').lower()
+      is_hls = protocol.startswith('m3u8') or (
+          isinstance(filename, str) and ('.m3u8' in filename or '/hls' in filename.lower())
+      )
       if is_hls:
           before_opts = '-protocol_whitelist file,http,https,tcp,tls,crypto'
       else:
@@ -153,10 +159,11 @@ class  YTDLSource(discord.PCMVolumeTransformer):
 
       ffmpeg_opts = {
          'before_options': before_opts,
-         'options': FFMPEG_OPTIONS['options']
+         'options': FFMPEG_OPTIONS['options'],
+         'stderr': sys.stderr,
       }
 
-      print(f'[MUSIC] Stream URL type: {"HLS" if is_hls else "Direct"} | Headers: {list(http_headers.keys())}', flush=True)
+      print(f'[MUSIC] Stream URL type: {"HLS" if is_hls else "Direct"} ({protocol or "unknown"}) | Headers: {list(http_headers.keys())}', flush=True)
       return cls(discord.FFmpegPCMAudio(filename, **ffmpeg_opts), data=data)
 
 
@@ -250,6 +257,12 @@ class Music(commands.Cog):
     self.client = client
     self.queue    = {}  # guild_id -> list of track info dicts
     self.for_queue = {}  # guild_id -> list of formatted strings for /queue display
+    try:
+        import davey
+        davey_ver = getattr(davey, '__version__', 'installed')
+    except ImportError:
+        davey_ver = 'not installed'
+    print(f'[MUSIC] Initialized | discord.py={discord.__version__} | davey={davey_ver}', flush=True)
 
   def _get_queue(self, guild_id: int) -> list:
       """Return this guild's track queue, creating it if needed."""

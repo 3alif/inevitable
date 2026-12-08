@@ -9,6 +9,25 @@ import sys
 import traceback
 
 
+def format_duration(seconds) -> Optional[str]:
+    """Format a duration in seconds like '3m 30s' (or '1h 2m 3s' / '45s')."""
+    if seconds is None:
+        return None
+    try:
+        total_seconds = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return None
+    if total_seconds < 0:
+        return None
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f'{hours}h {minutes}m {secs}s'
+    if minutes > 0:
+        return f'{minutes}m {secs}s'
+    return f'{secs}s'
+
+
 async def safe_send(send_coro_factory, retries=3):
     """Retry a Discord send/followup call with exponential backoff on 429s."""
     for attempt in range(retries):
@@ -43,6 +62,7 @@ class  YTDLSource(discord.PCMVolumeTransformer):
     self.thumbnail = data.get('thumbnail')
     self.webpage_url = data.get('webpage_url')
     self.uploader = data.get('uploader') or data.get('artist') or data.get('creator')
+    self.duration = data.get('duration')
   
   _YDL_OPTS = {
       'format': 'bestaudio[protocol^=http]/bestaudio/best',
@@ -84,6 +104,7 @@ class  YTDLSource(discord.PCMVolumeTransformer):
           'webpage_url': data.get('webpage_url') or data.get('url'),
           'uploader': data.get('uploader') or data.get('artist') or data.get('creator'),
           'thumbnail': data.get('thumbnail'),
+          'duration': data.get('duration'),
       }
 
   @classmethod
@@ -215,18 +236,7 @@ class SearchResultsView(discord.ui.View):
             print(f'[MUSIC] Search select metadata error: {e}', flush=True)
             track = {**chosen, 'query': chosen['webpage_url']}
 
-        self.music_cog._get_queue(interaction.guild.id).append(track)
-        track_url = track.get('webpage_url')
-        title_display = (
-            f'[{track["title"]}]({track_url})' if track_url else f'**{track["title"]}**'
-        )
-        self.music_cog._get_for_queue(interaction.guild.id).append(
-            f'{title_display} | `Requested by: {interaction.user}`'
-        )
-        queue_embed = discord.Embed(
-            description=f'🎵 Track added to queue: {title_display}',
-            color=discord.Color.greyple()
-        )
+        queue_embed = self.music_cog.enqueue_track(interaction, track)
         await safe_send(lambda: interaction.followup.send(embed=queue_embed))
 
         self.select.disabled = True
@@ -272,6 +282,42 @@ class Music(commands.Cog):
       """Return this guild's display queue, creating it if needed."""
       return self.for_queue.setdefault(guild_id, [])
 
+  def _format_title(self, title: str, url: Optional[str] = None, duration=None, *, bold_fallback: bool = True) -> str:
+      """Format a track title with optional link and duration badge."""
+      base = f'[{title}]({url})' if url else (f'**{title}**' if bold_fallback else title)
+      dur_str = format_duration(duration)
+      return f'{base} `{dur_str}`' if dur_str else base
+
+  def enqueue_track(self, interaction: discord.Interaction, track: dict) -> discord.Embed:
+      """Add a track to the guild queue and return the 'Track added to queue' embed."""
+      track['requester'] = interaction.user
+      self._get_queue(interaction.guild.id).append(track)
+
+      title_display = self._format_title(
+          track['title'],
+          track.get('webpage_url'),
+          track.get('duration'),
+      )
+      self._get_for_queue(interaction.guild.id).append(
+          f'{title_display} | `Requested by: {interaction.user}`'
+      )
+      return discord.Embed(
+          description=f'🎵 Track added to queue: {title_display}',
+          color=discord.Color.greyple(),
+      )
+
+  async def _on_track_finished(self, interaction: discord.Interaction, playback_state: dict):
+      """Delete the finished track's 'Started Playing' message and advance the queue."""
+      playback_state['finished'] = True
+      msg = playback_state.get('message')
+      if msg is not None:
+          playback_state['message'] = None
+          try:
+              await msg.delete()
+          except discord.HTTPException:
+              pass
+      await self.play_next(interaction)
+
   async def play_next(self, interaction: discord.Interaction):
     if len(self._get_queue(interaction.guild.id)) == 0:
        return
@@ -292,10 +338,15 @@ class Music(commands.Cog):
         print(f"[MUSIC] Fetching audio for: {track['title']}", flush=True)
         player = await YTDLSource.from_url(stream_url, loop=self.client.loop, stream=True)
 
+        playback_state = {'finished': False, 'message': None}
+
         def after_playing(error):
             if error:
                print(f"[MUSIC ERROR] Playback error: {error}", flush=True)
-            fut = asyncio.run_coroutine_threadsafe(self.play_next(interaction), self.client.loop)
+            fut = asyncio.run_coroutine_threadsafe(
+                self._on_track_finished(interaction, playback_state),
+                self.client.loop,
+            )
             try:
                fut.result()
             except Exception as ex:
@@ -305,8 +356,10 @@ class Music(commands.Cog):
         print(f"[MUSIC] Now playing: {player.title}", flush=True)
 
         track_url = player.webpage_url or track.get('webpage_url')
-        title_text = f'[{player.title}]({track_url})' if track_url else player.title
+        duration = player.duration if player.duration is not None else track.get('duration')
+        title_text = self._format_title(player.title, track_url, duration, bold_fallback=False)
         uploader = player.uploader or track.get('uploader')
+        requester = track.get('requester') or interaction.user
 
         embed = discord.Embed(
             title='Started Playing:',
@@ -317,8 +370,20 @@ class Music(commands.Cog):
             embed.add_field(name='Artist', value=uploader, inline=True)
         if hasattr(player, 'thumbnail') and player.thumbnail:
             embed.set_thumbnail(url=player.thumbnail)
-            
-        await safe_send(lambda: interaction.channel.send(embed=embed))
+        embed.set_footer(text=f'Requested by {requester}', icon_url=requester.display_avatar.url)
+
+        try:
+            msg = await safe_send(lambda: interaction.channel.send(embed=embed))
+            if msg is not None:
+                if playback_state['finished']:
+                    try:
+                        await msg.delete()
+                    except discord.HTTPException:
+                        pass
+                else:
+                    playback_state['message'] = msg
+        except Exception as send_err:
+            print(f"[MUSIC ERROR] Failed to send Started Playing embed: {send_err}", flush=True)
     except Exception as e:
         error_str = str(e)
         print(f"[MUSIC ERROR] Failed in play_next: {error_str}", flush=True)
@@ -390,14 +455,7 @@ class Music(commands.Cog):
               'The track may be geo-restricted or DRM-protected on SoundCloud.'
           ))
 
-      self._get_queue(interaction.guild.id).append(track)
-      track_url = track.get('webpage_url')
-      title_display = f'[{track["title"]}]({track_url})' if track_url else f'**{track["title"]}**'
-      self._get_for_queue(interaction.guild.id).append(f'{title_display} | `Requested by: {interaction.user}`')
-      queue_embed = discord.Embed(
-          description=f'🎵 Track added to queue: {title_display}',
-          color=discord.Color.greyple()
-      )
+      queue_embed = self.enqueue_track(interaction, track)
       await safe_send(lambda: interaction.followup.send(embed=queue_embed))
 
       if not interaction.guild.voice_client.is_playing() and not interaction.guild.voice_client.is_paused():

@@ -309,18 +309,14 @@ class Music(commands.Cog):
   def _build_queue_ended_embed(self) -> discord.Embed:
       """Build the embed shown when playback ends with an empty queue."""
       embed = discord.Embed(
-          title='Queue Ended!',
           description=(
               'All tracks have been played. Use /play to add more.\n'
               'Please, [vote](https://top.gg/bot/920757063599132683/vote). Your support inspire us.'
           ),
           color=discord.Colour.greyple(),
       )
-      if self.client.user:
-          embed.set_author(
-              name=self.client.user.name,
-              icon_url=self.client.user.display_avatar.url,
-          )
+      bot_avatar = self.client.user.display_avatar.url if self.client.user else None
+      embed.set_author(name='Queue Ended!', icon_url=bot_avatar)
       return embed
 
   async def _finalize_now_playing_message(self, guild_id: int, msg: Optional[discord.Message]):
@@ -387,20 +383,19 @@ class Music(commands.Cog):
         requester = track.get('requester') or interaction.user
 
         embed = discord.Embed(
-            title='Started Playing:',
-            description=f'{title_text}\n\nAll your votes inspire us. [Vote Here](https://top.gg/bot/920757063599132683/vote)',
+            description=(
+                f'{title_text}\n'
+                f'Requested by {requester.mention}\n'
+                'All your votes inspire us. [Vote Here](https://top.gg/bot/920757063599132683/vote)'
+            ),
             color=discord.Colour.greyple()
         )
-        if self.client.user:
-            embed.set_author(
-                name=self.client.user.name,
-                icon_url=self.client.user.display_avatar.url,
-            )
+        bot_avatar = self.client.user.display_avatar.url if self.client.user else None
+        embed.set_author(name='Started Playing:', icon_url=bot_avatar)
         if uploader:
             embed.add_field(name='Artist', value=uploader, inline=True)
         if hasattr(player, 'thumbnail') and player.thumbnail:
             embed.set_thumbnail(url=player.thumbnail)
-        embed.set_footer(text=f'Requested by {requester}', icon_url=requester.display_avatar.url)
 
         try:
             msg = await safe_send(lambda: interaction.channel.send(embed=embed))

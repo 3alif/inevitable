@@ -306,16 +306,41 @@ class Music(commands.Cog):
           color=discord.Color.greyple(),
       )
 
+  def _build_queue_ended_embed(self) -> discord.Embed:
+      """Build the embed shown when playback ends with an empty queue."""
+      embed = discord.Embed(
+          title='Queue Ended!',
+          description=(
+              'All tracks have been played. Use /play to add more.\n'
+              'Please, [vote](https://top.gg/bot/920757063599132683/vote). Your support inspire us.'
+          ),
+          color=discord.Colour.greyple(),
+      )
+      if self.client.user:
+          embed.set_author(
+              name=self.client.user.name,
+              icon_url=self.client.user.display_avatar.url,
+          )
+      return embed
+
+  async def _finalize_now_playing_message(self, guild_id: int, msg: Optional[discord.Message]):
+      """Delete the 'Started Playing' message if another track is queued, otherwise mark the queue ended."""
+      if msg is None:
+          return
+      try:
+          if len(self._get_queue(guild_id)) > 0:
+              await msg.delete()
+          else:
+              await msg.edit(embed=self._build_queue_ended_embed())
+      except discord.HTTPException:
+          pass
+
   async def _on_track_finished(self, interaction: discord.Interaction, playback_state: dict):
-      """Delete the finished track's 'Started Playing' message and advance the queue."""
+      """Finalize the finished track's 'Started Playing' message and advance the queue."""
       playback_state['finished'] = True
       msg = playback_state.get('message')
-      if msg is not None:
-          playback_state['message'] = None
-          try:
-              await msg.delete()
-          except discord.HTTPException:
-              pass
+      playback_state['message'] = None
+      await self._finalize_now_playing_message(interaction.guild.id, msg)
       await self.play_next(interaction)
 
   async def play_next(self, interaction: discord.Interaction):
@@ -366,6 +391,11 @@ class Music(commands.Cog):
             description=f'{title_text}\n\nAll your votes inspire us. [Vote Here](https://top.gg/bot/920757063599132683/vote)',
             color=discord.Colour.greyple()
         )
+        if self.client.user:
+            embed.set_author(
+                name=self.client.user.name,
+                icon_url=self.client.user.display_avatar.url,
+            )
         if uploader:
             embed.add_field(name='Artist', value=uploader, inline=True)
         if hasattr(player, 'thumbnail') and player.thumbnail:
@@ -376,10 +406,7 @@ class Music(commands.Cog):
             msg = await safe_send(lambda: interaction.channel.send(embed=embed))
             if msg is not None:
                 if playback_state['finished']:
-                    try:
-                        await msg.delete()
-                    except discord.HTTPException:
-                        pass
+                    await self._finalize_now_playing_message(guild_id, msg)
                 else:
                     playback_state['message'] = msg
         except Exception as send_err:
@@ -497,12 +524,13 @@ class Music(commands.Cog):
 
       lines = []
       for i, track in enumerate(results, 1):
-          title = track['title']
-          url   = track.get('webpage_url')
+          title_display = self._format_title(
+              track['title'],
+              track.get('webpage_url'),
+              track.get('duration'),
+          )
           artist = track.get('uploader') or 'Unknown Artist'
-          entry = f'`{i:02}.` [{title}]({url})' if url else f'`{i:02}.` **{title}**'
-          entry += f' — {artist}'
-          lines.append(entry)
+          lines.append(f'`{i:02}.` {title_display} — {artist}')
 
       guild_icon = interaction.guild.icon.url if interaction.guild.icon else None
       user_avatar = interaction.user.display_avatar.url
